@@ -2,6 +2,7 @@
 # Litterfall prediction - simple version
 # Put Total_annual_litterfall_SI.xlsx in the same folder, then run top to bottom.
 # ==============================================================================
+rm(list = ls())   # start clean: removes old objects left from earlier runs
 library(tidyverse)
 library(readxl)
 library(rpart)
@@ -16,14 +17,20 @@ dir.create("figs", showWarnings = FALSE)
 # ==============================================================================
 # Columns A:T only (U:W are empty). The file contains the text "NA" and some
 # "#VALUE!" errors, both turned into real NA values here.
-df <- read_excel("Total_annual_litterfall_SI.xlsx", range = cell_cols("A:T"),
-                 na = c("", "NA", "#VALUE!"), guess_max = 2000)
+DATA_FILE <- "Total_annual_litterfall_SI.xlsx"
+if (!file.exists(DATA_FILE)) {
+  message("File not found in ", getwd(), " - please select the Excel file.")
+  DATA_FILE <- file.choose()          # opens a window to pick the file
+}
+raw <- read_excel(DATA_FILE, range = cell_cols("A:T"),
+                  na = c("", "NA", "#VALUE!"), guess_max = 2000)
+cat("Columns read from Excel:", ncol(raw), "(should be 20)\n")
+stopifnot(ncol(raw) == 20)
 
-names(df) <- c("id", "site", "lat", "lon", "altitude", "mat", "map", "age",
-               "dbh", "height", "density", "leaf", "branch", "repro", "total",
-               "forest_type", "interval", "trap_size", "source", "origin")
-
-df <- df %>%
+df <- raw %>%
+  set_names(c("id", "site", "lat", "lon", "altitude", "mat", "map", "age",
+              "dbh", "height", "density", "leaf", "branch", "repro", "total",
+              "forest_type", "interval", "trap_size", "source", "origin")) %>%
   filter(!is.na(id)) %>%                        # drop blank rows
   select(-source, -interval, -trap_size) %>%
   distinct(across(-id), .keep_all = TRUE) %>%   # remove duplicate rows
@@ -72,13 +79,17 @@ ggsave("figs/boxplot_forest_type.png", p3, width = 6, height = 4)
 # ==============================================================================
 # Split by SITE, not by row: some sites have many rows (same forest, different
 # years), and mixing them across train and test would make results look too good.
-features   <- setdiff(names(df), c("id", "site", "total"))
+# Only these columns are used as predictors (nothing else can sneak in)
+features   <- c("lat", "lon", "altitude", "mat", "map", "age", "dbh", "height",
+                "density", "forest_type", "origin",
+                "mat_x_alt", "mat_x_map", "log_density",
+                "age_missing", "dbh_missing", "height_missing", "density_missing")
 test_sites <- sample(unique(df$site), ceiling(0.2 * length(unique(df$site))))
 test  <- df[df$site %in% test_sites, ]
 train <- df[!df$site %in% test_sites, ]
 # (safety: drop test rows whose category never appears in training)
 test  <- test[test$origin %in% train$origin &
-              test$forest_type %in% train$forest_type, ]
+                test$forest_type %in% train$forest_type, ]
 
 # fill missing numbers with the TRAIN median
 for (v in features[sapply(df[features], is.numeric)]) {
