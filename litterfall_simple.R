@@ -1,55 +1,59 @@
-# ==============================================================================
-# Litterfall prediction - simple version
-# Put Total_annual_litterfall_SI.xlsx in the same folder, then run top to bottom.
-# ==============================================================================
-rm(list = ls())   # start clean: removes old objects left from earlier runs
-library(tidyverse)
-library(readxl)
+rm(list = ls())  
 library(rpart)
 library(ranger)
 library(gbm)
+library(tidyverse)
+library(readxl)
 
-set.seed(42)
-dir.create("figs", showWarnings = FALSE)
 
-# ==============================================================================
-# PHASE 1: CLEANING [abdo]
-# ==============================================================================
-# Columns A:T only (U:W are empty). The file contains the text "NA" and some
-# "#VALUE!" errors, both turned into real NA values here.
-DATA_FILE <- "Total_annual_litterfall_SI.xlsx"
-if (!file.exists(DATA_FILE)) {
-  message("File not found in ", getwd(), " - please select the Excel file.")
-  DATA_FILE <- file.choose()          # opens a window to pick the file
-}
-raw <- read_excel(DATA_FILE, range = cell_cols("A:T"),
-                  na = c("", "NA", "#VALUE!"), guess_max = 2000)
-cat("Columns read from Excel:", ncol(raw), "(should be 20)\n")
-stopifnot(ncol(raw) == 20)
-
+file <- "Total_annual_litterfall_SI.xlsx"
+if (!file.exists(file)) file <- file.choose() 
+raw <- read_excel(file, range = cell_cols("A:T"), guess_max = 2000,
+                  na = c("", "NA", "#VALUE!"))
+glimpse(raw)
 df <- raw %>%
   set_names(c("id", "site", "lat", "lon", "altitude", "mat", "map", "age",
               "dbh", "height", "density", "leaf", "branch", "repro", "total",
               "forest_type", "interval", "trap_size", "source", "origin")) %>%
-  filter(!is.na(id)) %>%                        # drop blank rows
-  select(-source, -interval, -trap_size) %>%
-  distinct(across(-id), .keep_all = TRUE) %>%   # remove duplicate rows
-  filter(!is.na(total)) %>%                     # need the target
+  select(-source, -interval, -trap_size) %>%   # not need these
+  filter(!is.na(id))
+df <- df %>%
   mutate(site = as.character(site),
-         forest_type = factor(forest_type),
-         origin = factor(origin),
-         # BUG in the original file: the Reproduction column is the formula
-         # =R+S (trap size + source), which gives 0.5, 1 or #VALUE!.
-         # Real value = total - leaf - branch (never negative in this data).
-         repro = total - leaf - branch)
+         forest_type = factor(str_squish(forest_type)),
+         origin = factor(str_squish(origin)))
+n_before <- nrow(df)
+df <- distinct(df, across(-id), .keep_all = TRUE)
+dup <- n_before - nrow(df)
 
-write_csv(df, "forest_litterfall_clean.csv")   # cleaned file for the team
+df <- df %>% mutate(repro = pmax(total - leaf - branch, 0))
 
-# leaf/branch/repro add up to total, so using them to predict total would
-# leak the answer. Keep them out of the models.
-df <- select(df, -leaf, -branch, -repro)
-cat("Clean data:", nrow(df), "rows,", length(unique(df$site)), "sites\n")
 
+no_total <- sum(is.na(df$total))
+df <- filter(df, !is.na(total))
+
+
+na_report <- tibble(column = names(df),
+                    n_NA = colSums(is.na(df)),
+                    pct_NA = round(100 * colMeans(is.na(df)), 1)) %>%
+  arrange(desc(n_NA))
+print(na_report)
+
+write_csv(df, "forest_litterfall_clean.csv")
+saveRDS(df, "forest_litterfall_clean.rds")
+write_csv(na_report, "missingness_report.csv")
+
+note <- c(
+  "WHAT ABDO DID",
+  paste("Rows read:", nrow(raw)),
+  paste("Duplicate rows thrown:", dup),
+  paste("Rows with no total thrown:", no_total),
+  "Columns thrown: source, interval, trap_size (not predictors)",
+  "Repro column fixed: total - leaf - branch (Excel formula was broken)",
+  "Missing stay NA. Fill later in model, train data only.",
+  paste("Final:", nrow(df), "rows,", ncol(df), "columns")
+)
+writeLines(note, "cleaning_note.txt")
+cat(note, sep = "\n")
 # ==============================================================================
 # PHASE 2: NEW FEATURES + PLOTS [yasmeen]
 # ==============================================================================
@@ -75,11 +79,6 @@ p3 <- ggplot(df, aes(forest_type, total, fill = origin)) + geom_boxplot() +
 ggsave("figs/boxplot_forest_type.png", p3, width = 6, height = 4)
 
 # ==============================================================================
-# PHASE 3: TRAIN/TEST SPLIT + 2 LAB MODELS [moaaz]
-# ==============================================================================
-# Split by SITE, not by row: some sites have many rows (same forest, different
-# years), and mixing them across train and test would make results look too good.
-# Only these columns are used as predictors (nothing else can sneak in)
 features   <- c("lat", "lon", "altitude", "mat", "map", "age", "dbh", "height",
                 "density", "forest_type", "origin",
                 "mat_x_alt", "mat_x_map", "log_density",
@@ -87,11 +86,8 @@ features   <- c("lat", "lon", "altitude", "mat", "map", "age", "dbh", "height",
 test_sites <- sample(unique(df$site), ceiling(0.2 * length(unique(df$site))))
 test  <- df[df$site %in% test_sites, ]
 train <- df[!df$site %in% test_sites, ]
-# (safety: drop test rows whose category never appears in training)
-test  <- test[test$origin %in% train$origin &
-                test$forest_type %in% train$forest_type, ]
+test  <- test[test$origin %in% train$origin &test$forest_type %in% train$forest_type, ]
 
-# fill missing numbers with the TRAIN median
 for (v in features[sapply(df[features], is.numeric)]) {
   m <- median(train[[v]], na.rm = TRUE)
   train[[v]][is.na(train[[v]])] <- m
@@ -113,40 +109,32 @@ tree_fit  <- rpart(total ~ ., data = train, control = rpart.control(minsplit = 6
 tree_pred <- predict(tree_fit, test)
 
 # ==============================================================================
-# PHASE 4: 2 AI-ASSISTED MODELS + ABLATION [tarek]
-# ==============================================================================
 # Model 3: random forest
 rf_fit  <- ranger(total ~ ., data = train, num.trees = 500, seed = 42)
 rf_pred <- predict(rf_fit, test)$predictions
 
 # Model 4: gradient boosting
 gbm_fit  <- gbm(total ~ ., data = train, distribution = "gaussian",
-                n.trees = 300, interaction.depth = 2, shrinkage = 0.05,
-                n.minobsinnode = 3, verbose = FALSE)
+                n.trees = 300, interaction.depth = 2, shrinkage = 0.05,n.minobsinnode = 3, verbose = FALSE)
 gbm_pred <- predict(gbm_fit, test, n.trees = 300)
 
-# 4-model results table
+# Models results table
 preds <- list("Linear Regression" = lm_pred, "Decision Tree" = tree_pred,
               "Random Forest" = rf_pred, "Gradient Boosting" = gbm_pred)
 
 results <- tibble(
-  model = names(preds),
-  RMSE  = sapply(preds, rmse, obs = test$total),
-  MAE   = sapply(preds, mae,  obs = test$total),
-  R2    = sapply(preds, r2,   obs = test$total)
-) %>% arrange(RMSE)
+  model = names(preds),RMSE  = sapply(preds, rmse, obs = test$total),
+  MAE   = sapply(preds, mae,  obs = test$total),R2    = sapply(preds, r2,   obs = test$total)) %>% arrange(RMSE)
 print(results)
 write_csv(results, "results_table.csv")
 
-# Ablation: drop one feature at a time, refit random forest, see how RMSE changes
+# Ablation table
 base_rmse <- rmse(test$total, rf_pred)
-
 ablation <- map_dfr(features, function(f) {
   keep <- setdiff(names(train), f)
   fit  <- ranger(total ~ ., data = train[keep], num.trees = 500, seed = 42)
-  tibble(dropped = f,
-         RMSE = rmse(test$total, predict(fit, test[keep])$predictions)) %>%
-    mutate(change = RMSE - base_rmse)    # positive = model got worse
+  tibble(dropped = f,RMSE = rmse(test$total, predict(fit, test[keep])$predictions)) %>%
+    mutate(change = RMSE - base_rmse)   
 }) %>% arrange(desc(change))
 print(ablation)
 write_csv(ablation, "ablation_table.csv")
